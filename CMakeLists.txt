@@ -6,13 +6,16 @@
 # 'LICENSE', which is part of this source code package.
 #
 
-cmake_minimum_required(VERSION 2.8)
+cmake_minimum_required(VERSION 3.15)
 project(cen64 C)
 
 set(CMAKE_MODULE_PATH "${CMAKE_SOURCE_DIR}/cmake/Modules" ${CMAKE_MODULE_PATH})
 
 if(APPLE)
-  find_package(OpenGLXQuartz REQUIRED)
+find_package(SDL2 REQUIRED)
+find_package(GLEW REQUIRED)
+find_package(OpenGL REQUIRED)
+
   # Needed for signal.h on OS X.
   add_definitions(-D_DARWIN_C_SOURCE)
 else(APPLE)
@@ -25,7 +28,7 @@ find_package(Threads REQUIRED)
 
 # If using GCC, configure it accordingly.
 if (${CMAKE_C_COMPILER_ID} MATCHES GNU)
-  set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -Wextra -Wno-unused-parameter -std=c99")
+  set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fno-common -Wall -Wextra -Wno-unused-parameter -std=c99 -Werror=implicit-function-declaration")
 
   # Include architecture-specify machinery.
   execute_process(COMMAND ${CMAKE_C_COMPILER} -dumpmachine
@@ -98,14 +101,21 @@ if (${CMAKE_C_COMPILER_ID} MATCHES GNU)
   endif (GCC_VERSION VERSION_GREATER 4.8 OR GCC_VERSION VERSION_EQUAL 4.8)
 
   # Check for undefined behaviour when debugging.
-  if (GCC_VERSION VERSION_GREATER 4.8 OR GCC_VERSION VERSION_EQUAL 4.8)
+  if (GCC_VERSION VERSION_GREATER 4.9 OR GCC_VERSION VERSION_EQUAL 4.9)
     set(CMAKE_C_FLAGS_DEBUG "${CMAKE_C_FLAGS_DEBUG} -fsanitize=undefined")
-  endif (GCC_VERSION VERSION_GREATER 4.8 OR GCC_VERSION VERSION_EQUAL 4.8)
+    set(CMAKE_EXE_LINKER_FLAGS_DEBUG "${CMAKE_EXE_LINKER_FLAGS_DEBUG} -fsanitize=undefined")
+  endif (GCC_VERSION VERSION_GREATER 4.9 OR GCC_VERSION VERSION_EQUAL 4.9)
 
   # Use fat LTO objects.
   if (GCC_VERSION VERSION_GREATER 4.9 OR GCC_VERSION VERSION_EQUAL 4.9)
     set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -ffat-lto-objects")
   endif (GCC_VERSION VERSION_GREATER 4.9 OR GCC_VERSION VERSION_EQUAL 4.9)
+
+  # Check for const-correctness.
+  if (GCC_VERSION VERSION_GREATER 5.1 OR GCC_VERSION VERSION_EQUAL 5.1)
+    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Werror=discarded-qualifiers")
+  endif (GCC_VERSION VERSION_GREATER 5.1 OR GCC_VERSION VERSION_EQUAL 5.1)
+  
 endif (${CMAKE_C_COMPILER_ID} MATCHES GNU)
 
 # If using Clang, configure it accordingly.
@@ -148,11 +158,7 @@ if (${CMAKE_C_COMPILER_ID} MATCHES Clang)
   endif (${CLANG_MACHINE} STREQUAL "arm")
 
   # Set architecture-independent flags.
-  if (APPLE)
-    set(CMAKE_C_FLAGS_DEBUG "-ggdb3 -g3 -O0")
-  else ()
-    set(CMAKE_C_FLAGS_DEBUG "-ggdb3 -g3 -O0 -fsanitize=undefined")
-  endif ()
+  set(CMAKE_C_FLAGS_DEBUG "-ggdb3 -g3 -O0")
   set(CMAKE_C_FLAGS_MINSIZEREL "-Os -DNDEBUG")
   set(CMAKE_C_FLAGS_RELEASE "-O3 -DNDEBUG")
   set(CMAKE_C_FLAGS_RELWITHDEBINFO "-O3 -DNDEBUG -ggdb3 -g3")
@@ -254,6 +260,7 @@ set(ARCH_X86_64_SOURCES
   ${PROJECT_SOURCE_DIR}/arch/x86_64/rsp/vdivh.c
   ${PROJECT_SOURCE_DIR}/arch/x86_64/rsp/rsp.c
   ${PROJECT_SOURCE_DIR}/arch/x86_64/rsp/vrsq.c
+  ${PROJECT_SOURCE_DIR}/arch/x86_64/rsp/transpose.c
 )
 
 set(BUS_SOURCES
@@ -263,6 +270,7 @@ set(BUS_SOURCES
 
 set(COMMON_SOURCES
   ${PROJECT_SOURCE_DIR}/common/debug.c
+  ${PROJECT_SOURCE_DIR}/common/hash_table.c
   ${PROJECT_SOURCE_DIR}/common/one_hot.c
   ${PROJECT_SOURCE_DIR}/common/reciprocal.c
 )
@@ -280,15 +288,20 @@ set(DEVICE_SOURCES
   ${PROJECT_SOURCE_DIR}/device/sha1.c
 )
 
+set(GDB_SOURCES
+  ${PROJECT_SOURCE_DIR}/gdb/gdb.c
+  ${PROJECT_SOURCE_DIR}/gdb/protocol.c
+)
+
 set(OS_SOURCES
   ${PROJECT_SOURCE_DIR}/os/common/gl_hints.c
   ${PROJECT_SOURCE_DIR}/os/common/input.c
+  ${PROJECT_SOURCE_DIR}/os/common/local_time.c
 )
 
 set(OS_POSIX_SOURCES
   ${PROJECT_SOURCE_DIR}/os/posix/alloc.c
   ${PROJECT_SOURCE_DIR}/os/posix/cpuid.c
-  ${PROJECT_SOURCE_DIR}/os/posix/local_time.c
   ${PROJECT_SOURCE_DIR}/os/posix/main.c
   ${PROJECT_SOURCE_DIR}/os/posix/rom_file.c
   ${PROJECT_SOURCE_DIR}/os/posix/save_file.c
@@ -297,10 +310,10 @@ set(OS_POSIX_SOURCES
 
 set(OS_WINAPI_SOURCES
   ${PROJECT_SOURCE_DIR}/os/winapi/alloc.c
+  ${PROJECT_SOURCE_DIR}/os/winapi/console.c
   ${PROJECT_SOURCE_DIR}/os/winapi/cpuid.c
   ${PROJECT_SOURCE_DIR}/os/winapi/gl_config.c
   ${PROJECT_SOURCE_DIR}/os/winapi/gl_window.c
-  ${PROJECT_SOURCE_DIR}/os/winapi/local_time.c
   ${PROJECT_SOURCE_DIR}/os/winapi/main.c
   ${PROJECT_SOURCE_DIR}/os/winapi/rom_file.c
   ${PROJECT_SOURCE_DIR}/os/winapi/save_file.c
@@ -311,6 +324,12 @@ set(OS_X11_SOURCES
   ${PROJECT_SOURCE_DIR}/os/x11/gl_config.c
   ${PROJECT_SOURCE_DIR}/os/x11/gl_window.c
 )
+
+set(OS_SDL_SOURCES
+  ${PROJECT_SOURCE_DIR}/os/sdl/gl_config.c
+  ${PROJECT_SOURCE_DIR}/os/sdl/gl_window.c
+)
+
 
 set(PI_SOURCES
   ${PROJECT_SOURCE_DIR}/pi/controller.c
@@ -360,6 +379,7 @@ set(VR4300_SOURCES
   ${PROJECT_SOURCE_DIR}/vr4300/cpu.c
   ${PROJECT_SOURCE_DIR}/vr4300/dcache.c
   ${PROJECT_SOURCE_DIR}/vr4300/decoder.c
+  ${PROJECT_SOURCE_DIR}/vr4300/debug.c
   ${PROJECT_SOURCE_DIR}/vr4300/fault.c
   ${PROJECT_SOURCE_DIR}/vr4300/functions.c
   ${PROJECT_SOURCE_DIR}/vr4300/icache.c
@@ -374,7 +394,6 @@ set(VR4300_SOURCES
 #
 if (DEFINED WIN32)
   include_directories(${PROJECT_SOURCE_DIR}/os/winapi)
-  set(EXTRA_OS_EXE WIN32)
   if (NOT MSVC)
     set(EXTRA_OS_LIBS mingw32 opengl32 winmm ws2_32)
   else ()
@@ -385,26 +404,41 @@ if (DEFINED WIN32)
     ${OS_COMMON_SOURCES}
     ${OS_WINAPI_SOURCES}
   )
-else ()
+elseif(DEFINED APPLE)
   include_directories(${PROJECT_SOURCE_DIR}/os/posix)
-  include_directories(${PROJECT_SOURCE_DIR}/os/x11)
-  include_directories(${X11_xf86vmode_INCLUDE_PATH})
+  include_directories(${PROJECT_SOURCE_DIR}/os/sdl)
+  include_directories(${SDL2_INCLUDE_DIRS})
 
   list(APPEND OS_SOURCES
     ${OS_COMMON_SOURCES}
     ${OS_POSIX_SOURCES}
-    ${OS_X11_SOURCES}
+    ${OS_SDL_SOURCES}
   )
+ else()
+ include_directories(${PROJECT_SOURCE_DIR}/os/posix)
+ include_directories(${PROJECT_SOURCE_DIR}/os/x11)
+ include_directories(${X11_xf86vmode_INCLUDE_PATH})
+
+ list(APPEND OS_SOURCES
+   ${OS_COMMON_SOURCES}
+   ${OS_POSIX_SOURCES}
+   ${OS_X11_SOURCES}
+ )
+
 endif (DEFINED WIN32)
 
 #
 # Glob all the files together.
 #
 if (DEFINED UNIX)
-  find_package(X11 REQUIRED)
-
+  if(NOT DEFINED APPLE)
+    find_package(X11 REQUIRED)
+    set(VIDEO_LIB ${X11_X11_LIB})
+  else()
+    set(VIDEO_LIB ${SDL2_LIBRARIES})
+  endif()
   if (${CMAKE_C_COMPILER_ID} MATCHES GNU OR ${CMAKE_C_COMPILER_ID} MATCHES Clang OR ${CMAKE_C_COMPILER_ID} MATCHES Intel)
-    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -D_POSIX_C_SOURCE=200112L -D_BSD_SOURCE")
+    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -D_POSIX_C_SOURCE=200112L -D_BSD_SOURCE -D_DEFAULT_SOURCE")
   endif (${CMAKE_C_COMPILER_ID} MATCHES GNU OR ${CMAKE_C_COMPILER_ID} MATCHES Clang OR ${CMAKE_C_COMPILER_ID} MATCHES Intel)
 endif (DEFINED UNIX)
 
@@ -432,6 +466,7 @@ add_executable(cen64
   ${COMMON_SOURCES}
   ${DD_SOURCES}
   ${DEVICE_SOURCES}
+  ${GDB_SOURCES}
   ${OS_SOURCES}
   ${PI_SOURCES}
   ${RDP_SOURCES}
@@ -445,9 +480,9 @@ add_executable(cen64
 target_link_libraries(cen64
 	${EXTRA_OS_LIBS}
   ${OPENAL_LIBRARY}
-  ${OPENGL_gl_LIBRARY}
+  ${OPENGL_LIBRARY}
   ${ICONV_LIBRARIES}
-  ${X11_X11_LIB}
+  ${VIDEO_LIB}
   ${CMAKE_THREAD_LIBS_INIT}
 )
 

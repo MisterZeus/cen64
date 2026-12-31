@@ -25,6 +25,8 @@ enum vr4300_fault_id {
 
 extern const char *vr4300_fault_mnemonics[NUM_VR4300_FAULTS];
 
+cen64_cold void VR4300_BRPT(struct vr4300 *vr4300);
+cen64_cold void VR4300_TRAP(struct vr4300 *vr4300);
 cen64_cold void VR4300_CPU(struct vr4300 *vr4300);
 cen64_cold void VR4300_DADE(struct vr4300 *vr4300);
 cen64_cold void VR4300_DCB(struct vr4300 *vr4300);
@@ -34,6 +36,7 @@ cen64_cold void VR4300_ICB(struct vr4300 *vr4300);
 cen64_cold void VR4300_INTR(struct vr4300 *vr4300);
 cen64_cold void VR4300_INV(struct vr4300 *vr4300);
 cen64_cold void VR4300_LDI(struct vr4300 *vr4300);
+cen64_cold void VR4300_RI(struct vr4300 *vr4300);
 cen64_cold void VR4300_RST(struct vr4300 *vr4300);
 cen64_cold void VR4300_SYSC(struct vr4300 *vr4300);
 cen64_cold void VR4300_WAT(struct vr4300 *vr4300);

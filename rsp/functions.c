@@ -282,16 +282,17 @@ void RSP_BGTZ_BLEZ(
 //
 void RSP_BREAK(struct rsp *rsp,
   uint32_t iw, uint32_t rs, uint32_t rt) {
-  struct rsp_exdf_latch *exdf_latch = &rsp->pipeline.exdf_latch;
-
-  uint32_t result = rsp->regs[RSP_CP0_REGISTER_SP_STATUS] |
-    (SP_STATUS_HALT | SP_STATUS_BROKE);
+  struct rsp_dfwb_latch *dfwb_latch = &rsp->pipeline.dfwb_latch;
 
   if (rsp->regs[RSP_CP0_REGISTER_SP_STATUS] & SP_STATUS_INTR_BREAK)
     signal_rcp_interrupt(rsp->bus->vr4300, MI_INTR_SP);
 
-  exdf_latch->result.dest = RSP_CP0_REGISTER_SP_STATUS;
-  exdf_latch->result.result = result;
+  // Prepare to halt the processor at the beginning of next cycle
+  // (when the WB stage will run). This make sure that executing BREAK
+  // in a delay slot works correctly: the processor halts just before
+  // running the branch target opcode, and resume from there when un-halted.
+  dfwb_latch->result.dest = RSP_CP0_REGISTER_SP_STATUS;
+  dfwb_latch->result.result = SP_SET_HALT | SP_SET_BROKE;
 }
 
 //
@@ -469,6 +470,26 @@ void RSP_LQRV_SQRV(struct rsp *rsp,
     : rsp_vload_group4;
 
   exdf_latch->request.packet.p_vect.dest = dest;
+}
+
+//
+// LTV
+// STV
+//
+void RSP_LTV_STV(struct rsp *rsp,
+  uint32_t iw, uint32_t rs, uint32_t rt) {
+  struct rsp_exdf_latch *exdf_latch = &rsp->pipeline.exdf_latch;
+  unsigned op = iw >> 29 & 0x1;
+
+  exdf_latch->request.addr = rs + (sign_extend_6(iw) << 4);
+  exdf_latch->request.type = RSP_MEM_REQUEST_TRANSPOSE;
+
+  exdf_latch->request.packet.p_transpose.vt = GET_VT(iw) & 0x18;
+  exdf_latch->request.packet.p_transpose.element = GET_EL(iw) >> 1;
+
+  exdf_latch->request.packet.p_transpose.transpose_func = op
+    ? rsp_stv
+    : rsp_ltv;
 }
 
 //

@@ -161,8 +161,32 @@ cen64_flatten static inline void rsp_df_stage(struct rsp *rsp) {
 
   addr = request->addr & 0xFFF;
 
+  // Scalar unit DMEM access.
+  if (request->type == RSP_MEM_REQUEST_INT_MEM) {
+    uint32_t rdqm = request->packet.p_int.rdqm;
+    uint32_t wdqm = request->packet.p_int.wdqm;
+    uint32_t data = request->packet.p_int.data;
+    unsigned rshift = request->packet.p_int.rshift;
+    uint32_t word;
+
+    memcpy(&word, rsp->mem + addr, sizeof(word));
+
+    word = byteswap_32(word);
+    dfwb_latch->result.result = rdqm & (((int32_t) word) >> rshift);
+    word = byteswap_32((word & ~wdqm) | (data & wdqm));
+
+    memcpy(rsp->mem + addr, &word, sizeof(word));
+  }
+  // Transposed vector unit DMEM access.
+  else if (request->type == RSP_MEM_REQUEST_TRANSPOSE) {
+    unsigned element = request->packet.p_transpose.element;
+    unsigned vt = request->packet.p_transpose.vt;
+
+    exdf_latch->request.packet.p_transpose.transpose_func(
+      rsp, addr, element, vt);
+  }
   // Vector unit DMEM access.
-  if (request->type != RSP_MEM_REQUEST_INT_MEM) {
+  else {
     uint16_t *regp = rsp->cp2.regs[request->packet.p_vect.dest].e;
     unsigned element = request->packet.p_vect.element;
     rsp_vect_t reg, dqm;
@@ -179,34 +203,24 @@ cen64_flatten static inline void rsp_df_stage(struct rsp *rsp) {
       rsp, addr, element, regp, reg, dqm);
   }
 
-  // Scalar unit DMEM access.
-  else {
-    uint32_t rdqm = request->packet.p_int.rdqm;
-    uint32_t wdqm = request->packet.p_int.wdqm;
-    uint32_t data = request->packet.p_int.data;
-    unsigned rshift = request->packet.p_int.rshift;
-    uint32_t word;
-
-    memcpy(&word, rsp->mem + addr, sizeof(word));
-
-    word = byteswap_32(word);
-    dfwb_latch->result.result = rdqm & (((int32_t) word) >> rshift);
-    word = byteswap_32((word & ~wdqm) | (data & wdqm));
-
-    memcpy(rsp->mem + addr, &word, sizeof(word));
-  }
 }
 
 // Writeback stage.
-static inline void rsp_wb_stage(struct rsp *rsp) {
+static inline bool rsp_wb_stage(struct rsp *rsp) {
   const struct rsp_dfwb_latch *dfwb_latch = &rsp->pipeline.dfwb_latch;
 
-  rsp->regs[dfwb_latch->result.dest] = dfwb_latch->result.result;
+  if (dfwb_latch->result.dest == RSP_CP0_REGISTER_SP_STATUS) {
+    rsp_status_write(rsp, dfwb_latch->result.result);
+    return !(rsp->regs[RSP_CP0_REGISTER_SP_STATUS] & SP_STATUS_HALT);
+  } else
+    rsp->regs[dfwb_latch->result.dest] = dfwb_latch->result.result;
+  return true;
 }
 
 // Advances the processor pipeline by one clock.
 void rsp_cycle_(struct rsp *rsp) {
-  rsp_wb_stage(rsp);
+  if (unlikely(!rsp_wb_stage(rsp)))
+    return;
   rsp_df_stage(rsp);
 
   rsp->pipeline.exdf_latch.result.dest = RSP_REGISTER_R0;

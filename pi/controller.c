@@ -34,18 +34,12 @@ void pi_cycle_(struct pi_controller *pi) {
 
   // DMA engine is finishing up with one entry.
   if (pi->bytes_to_copy > 0) {
-    uint32_t bytes = pi->bytes_to_copy;
-
     // XXX: Defer actual movement of bytes until... now.
     // This is a giant hack; bytes should be DMA'd slowly.
-    // Also, why the heck does the OR do? I know the &
-    // clears the busy bit, but...
     pi->is_dma_read ? pi_dma_read(pi) : pi_dma_write(pi);
 
-    pi->regs[PI_DRAM_ADDR_REG] += bytes;
-    pi->regs[PI_CART_ADDR_REG] += bytes;
-    pi->regs[PI_STATUS_REG] &= ~0x1;
-    pi->regs[PI_STATUS_REG] |= 0x8;
+    pi->regs[PI_STATUS_REG] &= ~PI_STATUS_DMA_BUSY;
+    pi->regs[PI_STATUS_REG] |= PI_STATUS_INTERRUPT;
 
     signal_rcp_interrupt(pi->bus->vr4300, MI_INTR_PI);
 
@@ -56,21 +50,26 @@ void pi_cycle_(struct pi_controller *pi) {
 
 // Copies data from RDRAM to the PI
 static int pi_dma_read(struct pi_controller *pi) {
-  uint32_t dest = pi->regs[PI_CART_ADDR_REG] & 0xFFFFFFF;
-  uint32_t source = pi->regs[PI_DRAM_ADDR_REG] & 0x7FFFFF;
+  uint32_t dest = pi->regs[PI_CART_ADDR_REG] & 0xFFFFFFE;
+  uint32_t source = pi->regs[PI_DRAM_ADDR_REG] & 0x7FFFFE;
   uint32_t length = (pi->regs[PI_RD_LEN_REG] & 0xFFFFFF) + 1;
 
-  if (length & 7)
-    length = (length + 7) & ~7;
+  if (source & 0x7)
+    length -= source & 0x7;
 
-  // SRAM and FlashRAM
-  if (dest >= 0x08000000 && dest < 0x08010000) {
-    uint32_t addr = dest & 0x00FFFFF;
-
+  // Cartridge Domain 2 Address 2
+  if (dest >= 0x08000000 && dest < 0x10000000) {
     // SRAM
-    if (pi->sram->ptr != NULL && addr + length <= 0x8000)
-      memcpy((uint8_t *) (pi->sram->ptr) + addr, pi->bus->ri->ram + source, length);
-
+    if (pi->sram->ptr != NULL) {
+      // SRAM bank selection bits are [19:18]
+      uint32_t sram_bank = (dest >> 18) & 3;
+      // SRAM bank capacity is 256Kbits (0x8000 bytes)
+      uint32_t sram_offset = (sram_bank * 0x8000) + (dest & 0x7FFF);
+      // Check SRAM address boundaries to prevent contiguous access across banks
+      uint32_t sram_bank_end = (sram_offset + length - 1) / 0x8000;
+      if (sram_bank == sram_bank_end && sram_offset + length <= pi->sram->size)
+        memcpy((uint8_t *) (pi->sram->ptr) + sram_offset, pi->bus->ri->ram + source, length);
+    }
     // FlashRAM: Save the RDRAM destination address. Writing happens
     // after the system sends the flash write command (handled in
     // write_flashram)
@@ -81,17 +80,31 @@ static int pi_dma_read(struct pi_controller *pi) {
   else if ((source & 0x05000000) == 0x05000000)
     dd_dma_read(pi->bus->dd, source, dest, length);
 
+  // FIXME: verify these
+  pi->regs[PI_RD_LEN_REG] = 0x7F;
+  pi->regs[PI_DRAM_ADDR_REG] = (pi->regs[PI_DRAM_ADDR_REG] + length + 7) & ~7;
+  pi->regs[PI_CART_ADDR_REG] = (pi->regs[PI_CART_ADDR_REG] + length + 1) & ~1;
+
   return 0;
+}
+
+static void pi_rom_fetch(struct pi_controller *pi, uint32_t source, int32_t length, uint8_t *dest) {
+  int l = length;
+  if (source >= pi->rom_size)
+    l = 0;
+  else if (source + length > pi->rom_size)
+    l = pi->rom_size - source;
+  memcpy(dest, pi->rom + source, l);
+
+  // FIXME: verify this on real hardware
+  memset(dest+l, 0xFF, length - l);
 }
 
 // Copies data from the the PI into RDRAM.
 static int pi_dma_write(struct pi_controller *pi) {
-  uint32_t dest = pi->regs[PI_DRAM_ADDR_REG] & 0x7FFFFF;
-  uint32_t source = pi->regs[PI_CART_ADDR_REG] & 0xFFFFFFF;
-  uint32_t length = (pi->regs[PI_WR_LEN_REG] & 0xFFFFFF) + 1;
-
-  if (length & 7)
-    length = (length + 7) & ~7;
+  uint32_t dest = pi->regs[PI_DRAM_ADDR_REG] & 0x7FFFFE;
+  uint32_t source = pi->regs[PI_CART_ADDR_REG] & 0xFFFFFFE;
+  int32_t length = (pi->regs[PI_WR_LEN_REG] & 0xFFFFFF) + 1;
 
   if (pi->bus->dd->ipl_rom && (source & 0x06000000) == 0x06000000) {
     source &= 0x003FFFFF;
@@ -105,23 +118,30 @@ static int pi_dma_write(struct pi_controller *pi) {
   else if ((source & 0x05000000) == 0x05000000)
     dd_dma_write(pi->bus->dd, source, dest, length);
 
-  // SRAM and FlashRAM
-  else if (source >= 0x08000000 && source < 0x08010000) {
-    uint32_t addr = source & 0x00FFFFF;
-
-    if (pi->sram->ptr != NULL && addr + length <= 0x8000)
-      memcpy(pi->bus->ri->ram + dest, (const uint8_t *) (pi->sram->ptr) + addr, length);
-
+  // Cartridge Domain 2 Address 2
+  else if (source >= 0x08000000 && source < 0x10000000) {
+    // SRAM
+    if (pi->sram->ptr != NULL) {
+      // SRAM bank selection bits are [19:18]
+      uint32_t sram_bank = (source >> 18) & 3;
+      // SRAM bank capacity is 256Kbits (0x8000 bytes)
+      uint32_t sram_offset = (sram_bank * 0x8000) + (source & 0x7FFF);
+      // Check SRAM address boundaries to prevent contiguous access across banks
+      uint32_t sram_bank_end = (sram_offset + length - 1) / 0x8000;
+      if (sram_bank == sram_bank_end && sram_offset + length <= pi->sram->size)
+        memcpy(pi->bus->ri->ram + dest, (const uint8_t *) (pi->sram->ptr) + sram_offset, length);
+    }
+    // FlashRAM
     else if (pi->flashram.data != NULL) {
-      // SRAM
+      uint32_t flashram_offset = source & 0x1FFFF;
+      // FlashRAM status
       if (pi->flashram.mode == FLASHRAM_STATUS) {
         uint64_t status = htonll(pi->flashram.status);
         memcpy(pi->bus->ri->ram + dest, &status, 8);
       }
-
-      // FlashRAM
+      // FlashRAM read
       else if (pi->flashram.mode == FLASHRAM_READ)
-        memcpy(pi->bus->ri->ram + dest, pi->flashram.data + addr * 2, length);
+        memcpy(pi->bus->ri->ram + dest, pi->flashram.data + flashram_offset * 2, length);
     }
   }
 
@@ -130,23 +150,70 @@ static int pi_dma_write(struct pi_controller *pi) {
   }
 
   else if (pi->rom) {
-    if (source + length > pi->rom_size) {
-      unsigned i;
+    // PI_WR_LEN_REG has a weird behavior when read back. It almost always
+    // reads as 0x7F, with the only exception of very short transfers (<= 8
+    // bytes) where the actual value is affected by the DRAM alignment. This
+    // is just for full accuracy, nobody is probably relying on this value.
+    pi->regs[PI_WR_LEN_REG] = 0x7F;
+    if (length <= 8)
+      pi->regs[PI_WR_LEN_REG] -= pi->regs[PI_DRAM_ADDR_REG] & 7;
 
-      // TODO: Check for correctness against hardware.
-      // Is this the right address to use for open bus?
-      for (i = (pi->regs[PI_CART_ADDR_REG] + pi->rom_size + 3) & ~0x3;
-          i < pi->regs[PI_CART_ADDR_REG] + length; i += 4) {
-        uint32_t word = (i >> 16) | (i & 0xFFFF0000);
-        memcpy(pi->bus->ri->ram + dest + i, &word, sizeof(word));
+    // PI DMA has an internal cache of 128 bytes ("a block"). Data is fetched
+    // from ROM and then copied to RDRAM. The first block is handled "specially":
+    // if the RDRAM address is not a multiple of 8, the block is shorter so
+    // that the RDRAM address becomes a multiple of 8 afterwards, and a faster
+    // code-path is triggered (possibly, 64-bit transfers to RDRAM).
+    // This is visible because this feature is actually broken: there are two
+    // bugs lingering, so that in the end Nintendo documented that only
+    // 8-bytes aligned transfers were possible.
+    uint8_t mem[128];
+    bool first_block = true;
+
+    while (length > 0) {
+      uint32_t dest = pi->regs[PI_DRAM_ADDR_REG] & 0x7FFFFE;
+      int32_t misalign = dest & 0x7;
+
+      int32_t cur_len = length;
+      int32_t block_len = 128 - misalign;
+      if (cur_len > block_len)
+        cur_len = block_len;
+
+      // Decrease length (for next block). After first block, odd sizes
+      // are round up.
+      length -= cur_len;
+      if (length & 1) length += 1;
+
+      // Fetch block from ROM. ROM is always fetched as 16-bit words,
+      // so round up the actual transfer.
+      uint32_t source = pi->regs[PI_CART_ADDR_REG] & 0xFFFFFFE;
+      int32_t rom_fetch_len = (cur_len + 1) & ~1;
+      pi_rom_fetch(pi, source, rom_fetch_len, mem);
+      pi->regs[PI_CART_ADDR_REG] += rom_fetch_len;
+
+      // Writeback to RDRAM. Here come the lions.
+      if (first_block) {
+        // HARDWARE BUG #1: in the first block, there's an off-by-one, so the
+        // length is actually rounded up to even size just for the last byte.
+        // Notice that ROM transfers are rounded up anyway, so this additional
+        // byte was already fetched from ROM.
+        if (cur_len == block_len-1)
+          cur_len++;
+
+        // HARDWARE BUG #2: the length of data written back is decreased by the
+        // RDRAM misalignment. This is wrong because cur_len was already
+        // clamped to the block length, so this actually ends up leaving a
+        // hole in RDRAM of non-transferred data at the end of the first block.
+        cur_len -= misalign;
+        if (cur_len < 0)
+          cur_len = 0;
       }
 
-      length = pi->rom_size - source;
-    }
+      memcpy(pi->bus->ri->ram+dest, mem, cur_len);
+      pi->regs[PI_DRAM_ADDR_REG] += cur_len;
+      pi->regs[PI_DRAM_ADDR_REG] = (pi->regs[PI_DRAM_ADDR_REG] + 7) & ~7;
 
-    // TODO: Very hacky.
-    if (source < pi->rom_size)
-      memcpy(pi->bus->ri->ram + dest, pi->rom + source, length);
+      first_block = false;
+    }
   }
 
   return 0;
@@ -163,6 +230,9 @@ int pi_init(struct pi_controller *pi, struct bus_controller *bus,
   pi->flashram_file = flashram;
   pi->flashram.data = flashram->ptr;
   pi->is_viewer = is_viewer;
+
+  pi->regs[PI_RD_LEN_REG] = 0x7F;
+  pi->regs[PI_WR_LEN_REG] = 0x7F;
 
   pi->bytes_to_copy = 0;
   return 0;
@@ -219,26 +289,36 @@ int write_pi_regs(void *opaque, uint32_t address, uint32_t word, uint32_t dqm) {
   debug_mmio_write(pi, pi_register_mnemonics[reg], word, dqm);
 
   if (reg == PI_STATUS_REG) {
-    if (word & 0x1)
-      pi->regs[reg] = 0;
+    if (word & PI_STATUS_RESET_CONTROLLER)
+      pi->regs[reg] &= ~(PI_STATUS_IS_BUSY | PI_STATUS_ERROR);
 
-    if (word & 0x2) {
+    if (word & PI_STATUS_CLEAR_INTERRUPT) {
       clear_rcp_interrupt(pi->bus->vr4300, MI_INTR_PI);
-      pi->regs[reg] &= ~0x8;
+      pi->regs[reg] &= ~PI_STATUS_INTERRUPT;
     }
   }
 
   else {
+    if (pi->regs[PI_STATUS_REG] & PI_STATUS_IS_BUSY) {
+      pi->regs[PI_STATUS_REG] |= PI_STATUS_ERROR;
+      return 0;
+    }
+
     pi->regs[reg] &= ~dqm;
     pi->regs[reg] |= word;
 
-    if (reg == PI_CART_ADDR_REG)
+    if (reg == PI_DRAM_ADDR_REG) {
+      pi->regs[reg] &= 0x00FFFFFE;
+
+    } else if (reg == PI_CART_ADDR_REG) {
+      pi->regs[reg] &= 0xFFFFFFFE;
       dd_pi_write(pi->bus->dd, word);
+    }
 
     else if (reg == PI_WR_LEN_REG) {
       if (pi->regs[PI_DRAM_ADDR_REG] == 0xFFFFFFFF) {
-        pi->regs[PI_STATUS_REG] &= ~0x1;
-        pi->regs[PI_STATUS_REG] |= 0x8;
+        pi->regs[PI_STATUS_REG] &= ~PI_STATUS_DMA_BUSY;
+        pi->regs[PI_STATUS_REG] |= PI_STATUS_INTERRUPT;
 
         signal_rcp_interrupt(pi->bus->vr4300, MI_INTR_PI);
         return 0;
@@ -246,14 +326,14 @@ int write_pi_regs(void *opaque, uint32_t address, uint32_t word, uint32_t dqm) {
 
       pi->bytes_to_copy = (pi->regs[PI_WR_LEN_REG] & 0xFFFFFF) + 1;
       pi->counter = pi->bytes_to_copy / 2 + 100; // Assume ~2 bytes/clock?
-      pi->regs[PI_STATUS_REG] |= 0x9; // I'm busy!
+      pi->regs[PI_STATUS_REG] |= PI_STATUS_DMA_BUSY; // I'm busy!
       pi->is_dma_read = false;
     }
 
     else if (reg == PI_RD_LEN_REG) {
       if (pi->regs[PI_DRAM_ADDR_REG] == 0xFFFFFFFF) {
-        pi->regs[PI_STATUS_REG] &= ~0x1;
-        pi->regs[PI_STATUS_REG] |= 0x8;
+        pi->regs[PI_STATUS_REG] &= ~PI_STATUS_DMA_BUSY;
+        pi->regs[PI_STATUS_REG] |= PI_STATUS_INTERRUPT;
 
         signal_rcp_interrupt(pi->bus->vr4300, MI_INTR_PI);
         return 0;
@@ -261,7 +341,7 @@ int write_pi_regs(void *opaque, uint32_t address, uint32_t word, uint32_t dqm) {
 
       pi->bytes_to_copy = (pi->regs[PI_RD_LEN_REG] & 0xFFFFFF) + 1;
       pi->counter = pi->bytes_to_copy / 2 + 100; // Assume ~2 bytes/clock?
-      pi->regs[PI_STATUS_REG] |= 0x9; // I'm busy!
+      pi->regs[PI_STATUS_REG] |= PI_STATUS_DMA_BUSY; // I'm busy!
       pi->is_dma_read = true;
     }
   }
@@ -351,4 +431,3 @@ int write_sram(void *opaque, uint32_t address, uint32_t word, uint32_t dqm) {
   fprintf(stderr, "SRAM write\n");
   return 0;
 }
-

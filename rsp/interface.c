@@ -24,7 +24,7 @@ void rsp_dma_read(struct rsp *rsp) {
 
   // Force alignment.
   length = (length + 0x7) & ~0x7;
-  rsp->regs[RSP_CP0_REGISTER_DMA_CACHE] &= ~0x3;
+  rsp->regs[RSP_CP0_REGISTER_DMA_CACHE] &= ~0x7;
   rsp->regs[RSP_CP0_REGISTER_DMA_DRAM] &= ~0x7;
 
   // Check length.
@@ -41,7 +41,7 @@ void rsp_dma_read(struct rsp *rsp) {
       uint32_t dest_addr = (dest + j) & 0x1FFC;
       uint32_t word;
 
-      bus_read_word(rsp, source_addr, &word);
+      bus_read_word(rsp->bus, source_addr, &word);
 
       // Update opcode cache.
       if (dest_addr & 0x1000) {
@@ -69,7 +69,7 @@ void rsp_dma_write(struct rsp *rsp) {
 
   // Force alignment.
   length = (length + 0x7) & ~0x7;
-  rsp->regs[RSP_CP0_REGISTER_DMA_CACHE] &= ~0x3;
+  rsp->regs[RSP_CP0_REGISTER_DMA_CACHE] &= ~0x7;
   rsp->regs[RSP_CP0_REGISTER_DMA_DRAM] &= ~0x7;
 
   // Check length.
@@ -91,7 +91,7 @@ void rsp_dma_write(struct rsp *rsp) {
       if (!(source_addr & 0x1000))
         word = byteswap_32(word);
 
-      bus_write_word(rsp, dest_addr, word, ~0U);
+      bus_write_word(rsp->bus, dest_addr, word, ~0U);
       j += 4;
     } while (j < length);
 
@@ -144,11 +144,6 @@ int read_sp_regs2(void *opaque, uint32_t address, uint32_t *word) {
 int write_sp_mem(void *opaque, uint32_t address, uint32_t word, uint32_t dqm) {
   struct rsp *rsp = (struct rsp *) opaque;
   unsigned offset = address & 0x1FFC;
-  uint32_t orig_word;
-
-  memcpy(&orig_word, rsp->mem + offset, sizeof(orig_word));
-  orig_word = byteswap_32(orig_word) & ~dqm;
-  word = orig_word | word;
 
   // Update opcode cache.
   if (offset & 0x1000) {
@@ -180,8 +175,18 @@ int write_sp_regs2(void *opaque, uint32_t address, uint32_t word, uint32_t dqm) 
 
   debug_mmio_write(sp, sp_register_mnemonics[reg], word, dqm);
 
-  if (reg == SP_PC_REG)
+  if (reg == SP_PC_REG) {
+    // Setting the SP PC registers from the CPU basically forces the RSP to
+    // start from there, irrespective of existing pipeline stages, so we need
+    // to reset the pipeline.
+    // NOTE: this is currently broken when using multithreading if the CPU
+    // sets the PC while the RSP is running, so we just abort in this case
+    // which should not happen anyway in real world.
+    assert((rsp->regs[RSP_CP0_REGISTER_SP_STATUS] & SP_STATUS_HALT)
+      && "SP PC set while the RSP is running");
+    rsp_pipeline_init(&rsp->pipeline);
     rsp->pipeline.ifrd_latch.pc = word & 0xFFC;
+  }
 
   else
     abort();

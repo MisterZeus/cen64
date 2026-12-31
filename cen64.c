@@ -16,10 +16,14 @@
 #include "device/options.h"
 #include "device/sha1.h"
 #include "device/sha1_sums.h"
+#include "gdb/gdb.h"
 #include "os/common/alloc.h"
 #include "os/common/rom_file.h"
 #include "os/common/save_file.h"
 #include "os/cpuid.h"
+#ifdef _WIN32
+#include "os/winapi/console.h"
+#endif
 #include "pi/is_viewer.h"
 #include "thread.h"
 #include <stdlib.h>
@@ -51,6 +55,10 @@ int cen64_main(int argc, const char **argv) {
   struct save_file sram;
   struct save_file flashram;
   struct is_viewer is, *is_in = NULL;
+
+#ifdef _WIN32
+  check_start_from_explorer();
+#endif
 
   if (!cart_db_is_well_formed()) {
     printf("Internal cart detection database is not well-formed.\n");
@@ -95,8 +103,71 @@ int cen64_main(int argc, const char **argv) {
     return EXIT_FAILURE;
   }
 
-  if (cart.size >= 0x40 && (cart_info = cart_db_get_entry(cart.ptr)) != NULL)
+  if (cart.size >= 0x40 && (cart_info = cart_db_get_entry(cart.ptr)) != NULL) {
     printf("Detected cart: %s[%s] - %s\n", cart_info->rom_id, cart_info->regions, cart_info->description);
+
+    enum cart_db_save_type save_type = cart_info->save_type;
+    if (strcmp(cart_info->rom_id,"NK4") == 0) {
+      // Special case for Japanese Kirby 64, which has different save types for different revisions
+      uint8_t* rom = cart.ptr;
+      if(rom[0x3e] == 'J' && rom[0x3f] < 2) save_type = CART_DB_SAVE_TYPE_SRAM_256KBIT;
+    }
+
+    switch (save_type) {
+      case CART_DB_SAVE_TYPE_EEPROM_4KBIT:
+        if (options.eeprom_path == NULL) {
+          printf("Warning: cart saves to 4kbit EEPROM, but none specified (see -eep4k)\n");
+          open_save_file(NULL, 0x200, &eeprom, NULL);
+        } else {
+          if (options.eeprom_size != 0x200)
+             printf("Warning: cart saves to 4kbit EEPROM, but different size specified (see -eep4k)\n");
+        }
+        break;
+      case CART_DB_SAVE_TYPE_EEPROM_16KBIT:
+        if (options.eeprom_path == NULL) {
+          printf("Warning: cart saves to 16kbit EEPROM, but none specified (see -eep16k)\n");
+          open_save_file(NULL, 0x800, &eeprom, NULL);
+        } else {
+          if (options.eeprom_size != 0x800)
+             printf("Warning: cart saves to 16kbit EEPROM, but different size specified (see -eep16k)\n");
+        }
+        break;
+      case CART_DB_SAVE_TYPE_FLASH_1MBIT:
+        if (options.flashram_path == NULL) {
+          int created;
+          printf("Warning: cart saves to Flash, but none specified (see -flash)\n");
+          open_save_file(NULL, FLASHRAM_SIZE, &flashram, &created);
+          if (created) {
+            memset(flashram.ptr, 0xFF, FLASHRAM_SIZE);
+          }
+        }
+        break;
+      case CART_DB_SAVE_TYPE_SRAM_256KBIT:
+        if (options.sram_path == NULL) {
+          printf("Warning: cart saves to 256kbit SRAM, but none specified (see -sram256k)\n");
+          open_save_file(NULL, 0x8000, &sram, NULL);
+        } else if (options.sram_size != 0x8000) {
+          printf("Warning: cart saves to 256kbit SRAM, but different size specified (see -sram256k)\n");
+        }
+        break;
+      case CART_DB_SAVE_TYPE_SRAM_768KBIT:
+        if (options.sram_path == NULL) {
+          printf("Warning: cart saves to 768kbit SRAM, but none specified (see -sram768k)\n");
+          open_save_file(NULL, 0x18000, &sram, NULL);
+        } else if (options.sram_size != 0x18000) {
+          printf("Warning: cart saves to 768kbit SRAM, but different size specified (see -sram768k)\n");
+        }
+        break;
+      case CART_DB_SAVE_TYPE_SRAM_1MBIT:
+        if (options.sram_path == NULL) {
+          printf("Warning: cart saves to 1mbit SRAM, but none specified (see -sram1m)\n");
+          open_save_file(NULL, 0x20000, &sram, NULL);
+        } else if (options.sram_size != 0x20000) {
+          printf("Warning: cart saves to 1mbit SRAM, but different size specified (see -sram1m)\n");
+        }
+        break;
+    }
+  }
 
   if (load_paks(controller)) {
     cen64_alloc_cleanup();
@@ -110,7 +181,7 @@ int cen64_main(int argc, const char **argv) {
   }
 
   if (options.sram_path != NULL &&
-      open_save_file(options.sram_path, 0x8000, &sram, NULL)) {
+      open_save_file(options.sram_path, options.sram_size, &sram, NULL)) {
     cen64_alloc_cleanup();
     return EXIT_FAILURE;
   }
@@ -125,13 +196,11 @@ int cen64_main(int argc, const char **argv) {
       memset(flashram.ptr, 0xFF, FLASHRAM_SIZE);
   }
 
-  if (options.is_viewer_present) {
-    if (!is_viewer_init(&is)) {
-      cen64_alloc_cleanup();
-      return EXIT_FAILURE;
-    } else {
-      is_in = &is;
-    }
+  if (!is_viewer_init(&is, options.is_viewer_output)) {
+    cen64_alloc_cleanup();
+    return EXIT_FAILURE;
+  } else {
+    is_in = &is;
   }
 
   // Allocate memory for and create the device.
@@ -145,15 +214,27 @@ int cen64_main(int argc, const char **argv) {
 
     if (device_create(device, &ddipl, dd_variant, &ddrom,
       &pifrom, &cart, &eeprom, &sram,
-      &flashram, is_in, controller, options.no_audio, options.no_video) == NULL) {
+      &flashram, is_in, controller,
+      options.no_audio, options.no_video, options.enable_profiling) == NULL) {
       printf("Failed to create a device.\n");
       status = EXIT_FAILURE;
     }
 
     else {
+      struct gdb* debugger = NULL;
+
+      if (options.debugger_addr) {
+        debugger = gdb_alloc();
+        gdb_init(debugger, device, options.debugger_addr);
+      }
+
       device->multithread = options.multithread;
       status = run_device(device, options.no_video);
-      device_destroy(device);
+      device_destroy(device, options.cart_path);
+
+      if (debugger) {
+        gdb_destroy(debugger);
+      }
     }
 
     cen64_free(&cen64_device_mem);
@@ -226,7 +307,7 @@ int check_extensions(void) {
 #ifdef __SSSE3__
     compiled = EXT_SSSE3;
 #endif
-#ifdef __SSE41__
+#ifdef __SSE4_1__
     compiled = EXT_SSE41;
 #endif
 #ifdef __AVX__
@@ -387,9 +468,11 @@ int run_device(struct cen64_device *device, bool no_video) {
 
   if (cen64_thread_create(&thread, run_device_thread, device)) {
     printf("Failed to create the main emulation thread.\n");
-    device_destroy(device);
+    device_destroy(device, NULL);
     return 1;
   }
+
+  cen64_thread_setname(&thread, "device");
 
   if (!no_video)
     cen64_gl_window_thread(device);
@@ -400,6 +483,7 @@ int run_device(struct cen64_device *device, bool no_video) {
 }
 
 CEN64_THREAD_RETURN_TYPE run_device_thread(void *opaque) {
+  cen64_thread_setname(NULL, "device");
   struct cen64_device *device = (struct cen64_device *) opaque;
 
   device_run(device);

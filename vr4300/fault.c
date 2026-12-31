@@ -223,7 +223,14 @@ void VR4300_CPU(struct vr4300 *vr4300) {
 
 // DADE: Data address error exception.
 void VR4300_DADE(struct vr4300 *vr4300) {
-  abort(); // Hammertime!
+  struct vr4300_latch *common = &vr4300->pipeline.exdc_latch.common;
+  uint32_t cause, status;
+  uint64_t epc;
+
+  vr4300_ex_fault(vr4300, VR4300_FAULT_CPU);
+  vr4300_exception_prolog(vr4300, common, &cause, &status, &epc);
+  vr4300_exception_epilogue(vr4300, (cause & ~0xFF) | (1 << 28) | 0x10,
+    status, epc, 0x180);
 }
 
 // DCB: Data cache busy interlock.
@@ -256,13 +263,13 @@ void VR4300_DCM(struct vr4300 *vr4300) {
       int64_t sdata;
 
       paddr &= ~mask;
-      bus_read_word(vr4300, paddr, &hiword);
+      bus_read_word(vr4300->bus, paddr, &hiword);
 
       if (request->access_type != VR4300_ACCESS_DWORD)
         sdata = (uint64_t) hiword << (lshiftamt + 32);
 
       else {
-        bus_read_word(vr4300, paddr + 4, &loword);
+        bus_read_word(vr4300->bus, paddr + 4, &loword);
         sdata = ((uint64_t) hiword << 32) | loword;
         sdata = sdata << lshiftamt;
       }
@@ -280,11 +287,11 @@ void VR4300_DCM(struct vr4300 *vr4300) {
       paddr &= ~mask;
 
       if (request->access_type == VR4300_ACCESS_DWORD) {
-        bus_write_word(vr4300, paddr, data >> 32, dqm >> 32);
+        bus_write_word(vr4300->bus, paddr, data >> 32, dqm >> 32);
         paddr += 4;
       }
  
-      bus_write_word(vr4300, paddr, data, dqm);
+      bus_write_word(vr4300->bus, paddr, data, dqm);
     }
 
     vr4300_common_interlocks(vr4300, MEMORY_WORD_DELAY, 2);
@@ -301,7 +308,7 @@ void VR4300_DCM(struct vr4300 *vr4300) {
     memcpy(data, line->data, sizeof(data));
 
     for (i = 0; i < 4; i++)
-      bus_write_word(vr4300, bus_address + i * 4,
+      bus_write_word(vr4300->bus, bus_address + i * 4,
         data[i ^ (WORD_ADDR_XOR >> 2)], ~0);
   }
 
@@ -311,7 +318,7 @@ void VR4300_DCM(struct vr4300 *vr4300) {
 
   // Fill the cache line.
   for (i = 0; i < 4; i++)
-    bus_read_word(vr4300, paddr + i * 4,
+    bus_read_word(vr4300->bus, paddr + i * 4,
       data + (i ^ (WORD_ADDR_XOR >> 2)));
 
   vr4300_dcache_fill(&vr4300->dcache, vaddr, paddr, data);
@@ -345,6 +352,7 @@ void VR4300_DTLB(struct vr4300 *vr4300, unsigned miss, unsigned inv, unsigned mo
 
   vr4300_exception_epilogue(vr4300, (cause & ~0xFF) | (type << 2),
     status, epc, offs);
+  vr4300_debug_exception(&vr4300->debug);
 }
 
 // IADE: Instruction address error exception.
@@ -361,7 +369,7 @@ void VR4300_ICB(struct vr4300 *vr4300) {
   unsigned delay;
 
   if (!rfex_latch->cached) {
-    bus_read_word(vr4300, paddr, &rfex_latch->iw);
+    bus_read_word(vr4300->bus, paddr, &rfex_latch->iw);
     delay = MEMORY_WORD_DELAY;
   }
 
@@ -373,7 +381,7 @@ void VR4300_ICB(struct vr4300 *vr4300) {
 
     // Fill the cache line.
     for (i = 0; i < 8; i ++)
-      bus_read_word(vr4300, paddr + i * 4, line + i);
+      bus_read_word(vr4300->bus, paddr + i * 4, line + i);
 
     memcpy(&rfex_latch->iw, line + (vaddr >> 2 & 0x7), sizeof(rfex_latch->iw));
     vr4300_icache_fill(&vr4300->icache, icrf_latch->common.pc, paddr, line);
@@ -469,7 +477,45 @@ void VR4300_SYSC(struct vr4300 *vr4300) {
 
   vr4300_ex_fault(vr4300, VR4300_FAULT_SYSC);
   vr4300_exception_prolog(vr4300, common, &cause, &status, &epc);
-  vr4300_exception_epilogue(vr4300, (cause & ~0xFF) | 0x20,
+  vr4300_exception_epilogue(vr4300, (cause & ~0xFF) | (8 << 2),
+    status, epc, 0x180);
+}
+
+// BRPT: Breakpoint exception
+void VR4300_BRPT(struct vr4300 *vr4300) {
+  struct vr4300_latch *common = &vr4300->pipeline.exdc_latch.common;
+  uint32_t cause, status;
+  uint64_t epc;
+
+  vr4300_ex_fault(vr4300, VR4300_FAULT_BRPT);
+  vr4300_exception_prolog(vr4300, common, &cause, &status, &epc);
+  vr4300_exception_epilogue(vr4300, (cause & ~0xFF) | (9 << 2),
+    status, epc, 0x180);
+  vr4300_debug_exception(&vr4300->debug);
+}
+
+// TRAP: Trap exception
+void VR4300_TRAP(struct vr4300* vr4300) {
+  struct vr4300_latch *common = &vr4300->pipeline.exdc_latch.common;
+  uint32_t cause, status;
+  uint64_t epc;
+
+  vr4300_ex_fault(vr4300, VR4300_FAULT_TRAP);
+  vr4300_exception_prolog(vr4300, common, &cause, &status, &epc);
+  vr4300_exception_epilogue(vr4300, (cause & ~0xFF) | (13 << 2),
+    status, epc, 0x180);
+  vr4300_debug_exception(&vr4300->debug);
+}
+
+// RI: Reserved Instruction exception
+void VR4300_RI(struct vr4300* vr4300) {
+  struct vr4300_latch *common = &vr4300->pipeline.exdc_latch.common;
+  uint32_t cause, status;
+  uint64_t epc;
+
+  vr4300_ex_fault(vr4300, VR4300_FAULT_RI);
+  vr4300_exception_prolog(vr4300, common, &cause, &status, &epc);
+  vr4300_exception_epilogue(vr4300, (cause & ~0xFF) | (10 << 2),
     status, epc, 0x180);
 }
 
@@ -485,5 +531,6 @@ void VR4300_WAT(struct vr4300 *vr4300) {
     status, epc, 0x180);
 
   vr4300_dc_fault(vr4300, VR4300_FAULT_WAT);
+  vr4300_debug_exception(&vr4300->debug);
 }
 

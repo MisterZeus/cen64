@@ -406,6 +406,109 @@ int VR4300_BGTZ_BGTZL_BLEZ_BLEZL(
 }
 
 //
+// BREAK
+//
+int VR4300_BREAK(struct vr4300 *vr4300,
+  uint32_t unused(iw), uint64_t unused(rs), uint64_t unused(rt)) {
+  VR4300_BRPT(vr4300);
+  return 1;
+}
+
+//
+// TEQ
+// TGE
+// TGEI
+// TGEIU
+// TGEU
+// TLT
+// TLTI
+// TLTIU
+// TLTU
+// TNE
+// TNEI
+//
+int VR4300_TEQ_TNE(struct vr4300 *vr4300,
+  uint32_t iw, uint64_t rs, uint64_t rt) {
+
+  bool is_ne = iw >> 1 & 0x1;
+  bool cmp = rs == rt;
+
+  if (cmp != is_ne) {
+    VR4300_TRAP(vr4300);
+  }
+
+  return 0;
+}
+
+int VR4300_TEQI_TNEI(struct vr4300 *vr4300,
+  uint32_t iw, uint64_t rs, uint64_t unused(rt)) {
+  int64_t imm = (int16_t) iw;
+
+  bool is_ne = iw >> 17 & 0x1;
+  bool cmp = rs == (uint64_t)imm;
+
+  if (cmp != is_ne) {
+    VR4300_TRAP(vr4300);
+  }
+
+  return 0;
+}
+
+int VR4300_TGE_TLT(struct vr4300 *vr4300,
+  uint32_t iw, uint64_t rs, uint64_t rt) {
+
+  bool is_lt = iw >> 1 & 0x1;
+  bool cmp = (int64_t)rs >= (int64_t)rt;
+
+  if (cmp != is_lt) {
+    VR4300_TRAP(vr4300);
+  }
+
+  return 0;
+}
+
+int VR4300_TGEI_TLTI(struct vr4300 *vr4300,
+  uint32_t iw, uint64_t rs, uint64_t unused(rt)) {
+  int64_t imm = (int16_t) iw;
+
+  bool is_lt = iw >> 17 & 0x1;
+  bool cmp = (int64_t)rs >= imm;
+
+  if (cmp != is_lt) {
+    VR4300_TRAP(vr4300);
+  }
+
+  return 0;
+}
+
+int VR4300_TGEIU_TLTIU(struct vr4300 *vr4300,
+  uint32_t iw, uint64_t rs, uint64_t unused(rt)) {
+  int64_t imm = (int16_t) iw;
+
+  bool is_lt = iw >> 17 & 0x1;
+  bool cmp = rs >= (uint64_t)imm;
+
+  if (cmp != is_lt) {
+    VR4300_TRAP(vr4300);
+  }
+
+  return 0;
+}
+
+int VR4300_TGEU_TLTU(struct vr4300 *vr4300,
+  uint32_t iw, uint64_t rs, uint64_t rt) {
+
+  bool is_lt = iw >> 1 & 0x1;
+  bool cmp = rs >= rt;
+
+  if (cmp != is_lt) {
+    VR4300_TRAP(vr4300);
+  }
+
+  return 0;
+}
+
+//
 // CACHE
 //
 cen64_cold static int vr4300_cacheop_unimplemented(
@@ -470,7 +573,7 @@ cen64_cold static int vr4300_cacheop_dc_wb_invalidate(
     memcpy(data, line->data, sizeof(data));
 
     for (i = 0; i < 4; i++)
-      bus_write_word(vr4300, bus_address + i * 4,
+      bus_write_word(vr4300->bus, bus_address + i * 4,
         data[i ^ (WORD_ADDR_XOR >> 2)], ~0);
 
     line->metadata &= ~0x2;
@@ -495,7 +598,7 @@ cen64_cold static int vr4300_cacheop_dc_create_dirty_ex(
     memcpy(data, line->data, sizeof(data));
 
     for (i = 0; i < 4; i++)
-      bus_write_word(vr4300, bus_address + i * 4,
+      bus_write_word(vr4300->bus, bus_address + i * 4,
         data[i ^ (WORD_ADDR_XOR >> 2)], ~0);
 
     delay = DCACHE_ACCESS_DELAY;
@@ -531,7 +634,7 @@ cen64_cold static int vr4300_cacheop_dc_hit_wb_invalidate(
     memcpy(data, line->data, sizeof(data));
 
     for (i = 0; i < 4; i++)
-      bus_write_word(vr4300, bus_address + i * 4,
+      bus_write_word(vr4300->bus, bus_address + i * 4,
         data[i ^ (WORD_ADDR_XOR >> 2)], ~0);
 
     line->metadata &= ~0x1;
@@ -558,7 +661,7 @@ cen64_cold static int vr4300_cacheop_dc_hit_wb(
     memcpy(data, line->data, sizeof(data));
 
     for (i = 0; i < 4; i++)
-      bus_write_word(vr4300, bus_address + i * 4,
+      bus_write_word(vr4300->bus, bus_address + i * 4,
         data[i ^ (WORD_ADDR_XOR >> 2)], ~0);
 
     // TODO: Technically, it's clean now...
@@ -711,14 +814,20 @@ int VR4300_DIV_DIVU(struct vr4300 *vr4300,
   int64_t rs_sex = (int32_t) rs & sex_mask;
   int64_t rt_sex = (int32_t) rt & sex_mask;
 
+  int32_t div;
+  int32_t mod;
   if (likely(rt_sex != 0)) {
-    int32_t div = rs_sex / rt_sex;
-    int32_t mod = rs_sex % rt_sex;
-
-    // TODO: Delay the output a few cycles.
-    vr4300->regs[VR4300_REGISTER_LO] = div;
-    vr4300->regs[VR4300_REGISTER_HI] = mod;
+    div = rs_sex / rt_sex;
+    mod = rs_sex % rt_sex;
   }
+  else {
+    div = rs_sex < 0 ? 1 : -1;
+    mod = rs_sex;
+  }
+
+  // TODO: Delay the output a few cycles.
+  vr4300->regs[VR4300_REGISTER_LO] = div;
+  vr4300->regs[VR4300_REGISTER_HI] = mod;
 
   return vr4300_do_mci(vr4300, 37);
 }
@@ -728,18 +837,27 @@ int VR4300_DIV_DIVU(struct vr4300 *vr4300,
 //
 int VR4300_DDIV(struct vr4300 *vr4300,
   uint32_t iw, uint64_t _rs, uint64_t _rt) {
-  if (likely(_rt != 0)) {
-    int64_t rs = _rs;
-    int64_t rt = _rt;
 
-    uint64_t div = rs / rt;
-    uint64_t mod = rs % rt;
-
-    // TODO: Delay the output a few cycles.
-    vr4300->regs[VR4300_REGISTER_LO] = div;
-    vr4300->regs[VR4300_REGISTER_HI] = mod;
+  int64_t rs = _rs;
+  int64_t rt = _rt;
+  uint64_t div;
+  uint64_t mod;
+  if (unlikely(rs == INT64_MIN && rt == -1)) {
+    div = INT64_MIN;
+    mod = 0;
+  }
+  else if (likely(rt != 0)) {
+    div = rs / rt;
+    mod = rs % rt;
+  }
+  else {
+    div = rs < 0 ? 1 : -1;
+    mod = rs;
   }
 
+  // TODO: Delay the output a few cycles.
+  vr4300->regs[VR4300_REGISTER_LO] = div;
+  vr4300->regs[VR4300_REGISTER_HI] = mod;
   return vr4300_do_mci(vr4300, 69);
 }
 
@@ -748,14 +866,22 @@ int VR4300_DDIV(struct vr4300 *vr4300,
 //
 int VR4300_DDIVU(struct vr4300 *vr4300,
   uint32_t iw, uint64_t rs, uint64_t rt) {
-  if (likely(rt != 0)) {
-    uint64_t div = rs / rt;
-    uint64_t mod = rs % rt;
 
-    // TODO: Delay the output a few cycles.
-    vr4300->regs[VR4300_REGISTER_LO] = div;
-    vr4300->regs[VR4300_REGISTER_HI] = mod;
+  uint64_t div;
+  uint64_t mod;
+
+  if (likely(rt != 0)) {
+    div = rs / rt;
+    mod = rs % rt;
   }
+  else {
+    div = -1;
+    mod = rs;
+  }
+
+  // TODO: Delay the output a few cycles.
+  vr4300->regs[VR4300_REGISTER_LO] = div;
+  vr4300->regs[VR4300_REGISTER_HI] = mod;
 
   return vr4300_do_mci(vr4300, 69);
 }
@@ -934,6 +1060,9 @@ int VR4300_DSRLV(struct vr4300 *vr4300,
 //
 int VR4300_INVALID(struct vr4300 *vr4300,
   uint32_t iw, uint64_t unused(rs), uint64_t unused(rt)) {
+
+  VR4300_RI(vr4300);
+
 #ifndef NDEBUG
   struct vr4300_rfex_latch *rfex_latch = &vr4300->pipeline.rfex_latch;
 
@@ -1080,7 +1209,7 @@ cen64_hot int VR4300_LOAD_STORE(struct vr4300 *vr4300,
   unsigned lshiftamt = (3 - request_size) << 3;
   unsigned rshiftamt = (address & 0x3) << 3;
 
-  exdc_latch->request.vaddr = address & ~(sel_mask & 0x3);
+  exdc_latch->request.vaddr = address;
   exdc_latch->request.data = dqm | (sel_mask & ((rt << lshiftamt) >> rshiftamt));
   exdc_latch->request.wdqm = ((uint32_t) sel_mask << lshiftamt) >> rshiftamt;
   exdc_latch->request.postshift = 0;
@@ -1323,7 +1452,7 @@ int VR4300_SRA(struct vr4300 *vr4300,
   unsigned dest = GET_RD(iw);
   unsigned sa = iw >> 6 & 0x1F;
 
-  exdc_latch->result = (int32_t) rt >> sa;
+  exdc_latch->result = (int32_t) (rt >> sa);
   exdc_latch->dest = dest;
   return 0;
 }
@@ -1337,7 +1466,7 @@ int VR4300_SRAV(struct vr4300 *vr4300,
   unsigned dest = GET_RD(iw);
   unsigned sa = rs & 0x1F;
 
-  exdc_latch->result = (int32_t) rt >> sa;
+  exdc_latch->result = (int32_t) (rt >> sa);
   exdc_latch->dest = dest;
   return 0;
 }
@@ -1400,7 +1529,7 @@ int VR4300_SDL_SDR(struct vr4300 *vr4300,
     dqm = mask >> shiftamt;
   }
 
-  exdc_latch->request.vaddr = address & ~0x3ULL;
+  exdc_latch->request.vaddr = address;
   exdc_latch->request.data = data;
   exdc_latch->request.wdqm = dqm;
   exdc_latch->request.access_type = VR4300_ACCESS_DWORD;
@@ -1439,7 +1568,7 @@ int VR4300_SWL_SWR(struct vr4300 *vr4300,
     dqm = mask >> shiftamt;
   }
 
-  exdc_latch->request.vaddr = address & ~0x3ULL;
+  exdc_latch->request.vaddr = address;
   exdc_latch->request.data = data;
   exdc_latch->request.wdqm = dqm;
   exdc_latch->request.access_type = VR4300_ACCESS_WORD;

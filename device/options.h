@@ -22,16 +22,14 @@ struct cen64_options {
   const char *eeprom_path;
   size_t eeprom_size;
   const char *sram_path;
+  size_t sram_size;
   const char *flashram_path;
-  int is_viewer_present;
+  int is_viewer_output;
 
   struct controller *controller;
 
-#ifdef _WIN32
-  bool console;
-#endif
-
   bool enable_debugger;
+  bool enable_profiling;
   bool multithread;
   bool no_audio;
   bool no_video;

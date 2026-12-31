@@ -185,6 +185,12 @@ static int vr4300_ex_stage(struct vr4300 *vr4300) {
     vr4300_opcode_mnemonics[rfex_latch->opcode.id]);
 #endif
 
+  if (vr4300->profile_samples) {
+    uint32_t idx = rfex_latch->common.pc - 0x80000000;
+    idx &= (8 * 1024 * 1024) - 1;
+    vr4300->profile_samples[idx]++;
+  }
+
   exdc_latch->dest = VR4300_REGISTER_R0;
   exdc_latch->request.type = VR4300_BUS_REQUEST_NONE;
   return vr4300_function_table[rfex_latch->opcode.id](
@@ -292,6 +298,12 @@ static int vr4300_dc_stage(struct vr4300 *vr4300) {
           request->paddr = paddr;
           exdc_latch->cached = cached;
 
+          if (vr4300->profile_samples) {
+            uint32_t idx = exdc_latch->common.pc - 0x80000000;
+            idx &= (8 * 1024 * 1024) - 1;
+            vr4300->profile_samples[idx + (8 * 1024 * 1024)]++;
+          }
+
           // Miss: stall for one cycle, then move to the DCM phase.
           vr4300->pipeline.cycles_to_stall = 0;
           vr4300->regs[PIPELINE_CYCLE_TYPE] = 6;
@@ -310,6 +322,13 @@ static int vr4300_dc_stage(struct vr4300 *vr4300) {
 
         request->paddr = paddr;
         exdc_latch->cached = cached;
+
+        if (vr4300->profile_samples) {
+          uint32_t idx = exdc_latch->common.pc - 0x80000000;
+          idx &= (8 * 1024 * 1024) - 1;
+          vr4300->profile_samples[idx + (8 * 1024 * 1024)]++;
+        }
+
         VR4300_DCM(vr4300);
         return 1;
       }
@@ -502,6 +521,8 @@ void vr4300_cycle_(struct vr4300 *vr4300) {
   else {
     if (vr4300_wb_stage(vr4300))
       return;
+
+    vr4300_debug_check_breakpoints(&vr4300->debug, vr4300_get_pc(vr4300));
 
     if (vr4300_dc_stage(vr4300))
       return;

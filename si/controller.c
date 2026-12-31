@@ -71,14 +71,17 @@ int si_init(struct si_controller *si, struct bus_controller *bus,
 
   // Specify 8MiB RDRAM for 6102/6105 carts.
   if (si->ram[0x26] == 0x3F && si->ram[0x27] == 0x3F)
-    bus_write_word(si, 0x318, 0x800000, ~0U);
+    bus_write_word(si->bus, 0x318, 0x800000, ~0U);
 
   else if (si->ram[0x26] == 0x91 && si->ram[0x27] == 0x3F)
-    bus_write_word(si, 0x3F0, 0x800000, ~0U);
+    bus_write_word(si->bus, 0x3F0, 0x800000, ~0U);
 
   // initialize EEPROM
   si->eeprom.data = eeprom;
   si->eeprom.size = eeprom_size;
+
+  // initialize RTC
+  rtc_init(&si->rtc);
 
   // controllers
   memcpy(si->controller, controller, sizeof(struct controller) * 4);
@@ -122,13 +125,18 @@ int pif_perform_command(struct si_controller *si,
           break;
 
         case 4:
-          // XXX hack alert: this returns 16k EEPROM in the case of a
-          // 16k EEPROM and returns 4k EEPROM in all other cases. This
-          // is likely a hack to make games that expect EEPROM work,
-          // even if the user doesn't supply one on the command line.
-          recv_buf[0] = 0x00;
-          recv_buf[1] = si->eeprom.size == 0x800 ? 0xC0 : 0x80;
-          recv_buf[2] = 0x00;
+          switch (si->eeprom.size) {
+            case 0x200: // 4 kbit EEPROM
+              recv_buf[0] = 0x00;
+              recv_buf[1] = 0x80;
+              recv_buf[2] = 0x00;
+              break;
+            case 0x800: // 16 kbit EEPROM
+              recv_buf[0] = 0x00;
+              recv_buf[1] = 0xC0;
+              recv_buf[2] = 0x00;
+              break;
+          }
           break;
 
         default:
@@ -164,49 +172,61 @@ int pif_perform_command(struct si_controller *si,
 
     // Read from controller pak
     case 0x02:
-      if (channel < 4)
-        return controller_pak_read(&si->controller[channel],
-            send_buf, send_bytes, recv_buf, recv_bytes);
-      else
+      if (channel > 3) {
         assert(0 && "Invalid channel for controller pak read");
+        return 1;
+      }
+      return controller_pak_read(&si->controller[channel],
+        send_buf, send_bytes, recv_buf, recv_bytes);
 
     // Write to controller pak
     case 0x03:
-      if (channel < 4)
-        return controller_pak_write(&si->controller[channel],
-            send_buf, send_bytes, recv_buf, recv_bytes);
-      else
+      if (channel > 3) {
         assert(0 && "Invalid channel for controller pak write");
+        return 1;
+      }
+      return controller_pak_write(&si->controller[channel],
+        send_buf, send_bytes, recv_buf, recv_bytes);
 
     // EEPROM read
     case 0x04:
-      if (channel != 4)
+      if (channel != 4) {
         assert(0 && "Invalid channel for EEPROM read");
+        return 1;
+      }
       return eeprom_read(&si->eeprom, send_buf, send_bytes, recv_buf, recv_bytes);
 
     // EEPROM write
     case 0x05:
-      if (channel != 4)
+      if (channel != 4) {
         assert(0 && "Invalid channel for EEPROM write");
+        return 1;
+      }
       return eeprom_write(&si->eeprom, send_buf, send_bytes, recv_buf, recv_bytes);
 
     // RTC status
     case 0x06:
-      if (channel != 4)
+      if (channel != 4) {
         assert(0 && "Invalid channel for RTC status");
-      return rtc_status(send_buf, send_bytes, recv_buf, recv_bytes);
+        return 1;
+      }
+      return rtc_status(&si->rtc, send_buf, send_bytes, recv_buf, recv_bytes);
 
     // RTC read
     case 0x07:
-      if (channel != 4)
+      if (channel != 4) {
         assert(0 && "Invalid channel for RTC read");
-      return rtc_read(send_buf, send_bytes, recv_buf, recv_bytes);
+        return 1;
+      }
+      return rtc_read(&si->rtc, send_buf, send_bytes, recv_buf, recv_bytes);
 
     // RTC write
     case 0x08:
-      if (channel != 4)
+      if (channel != 4) {
         assert(0 && "Invalid channel for RTC write");
-      return rtc_write(send_buf, send_bytes, recv_buf, recv_bytes);
+        return 1;
+      }
+      return rtc_write(&si->rtc, send_buf, send_bytes, recv_buf, recv_bytes);
 
     // Unimplemented command:
     default:
@@ -219,7 +239,7 @@ int pif_perform_command(struct si_controller *si,
 // Emulates the PIF operation.
 void pif_process(struct si_controller *si) {
   unsigned channel = 0;
-  int ptr = 0;
+  unsigned ptr = 0;
 
   if (si->command[0x3F] != 0x1)
     return;
@@ -238,15 +258,23 @@ void pif_process(struct si_controller *si) {
       int8_t recv_bytes = si->command[ptr++];
       uint8_t recv_buf[0x40];
       uint8_t send_buf[0x40];
-      int result;
 
       if (recv_bytes == -2)
         break;
 
+      // SECURITY: Ensure memcpy cannot buffer overflow
+      // if send_bytes or recv_bytes exceed si->command.
+      if (
+        (ptr + send_bytes) > sizeof(si->command) ||
+        (ptr + send_bytes + recv_bytes) > sizeof(si->command)
+      )
+        break;
+
       memcpy(send_buf, si->command + ptr, send_bytes);
       ptr += send_bytes;
+      memcpy(recv_buf, si->command + ptr, recv_bytes);
 
-      result = pif_perform_command(si, channel,
+      int result = pif_perform_command(si, channel,
         send_buf, send_bytes, recv_buf, recv_bytes);
 
       if (result == 0) {
@@ -332,8 +360,6 @@ int write_pif_ram(void *opaque, uint32_t address, uint32_t word, uint32_t dqm) {
 int write_pif_rom_and_ram(void *opaque, uint32_t address, uint32_t word, uint32_t dqm) {
   if (address >= PIF_RAM_BASE_ADDRESS)
     return write_pif_ram(opaque, address, word, dqm);
-
-  assert(0 && "Attempt to write to PIF ROM.");
   return 0;
 }
 
